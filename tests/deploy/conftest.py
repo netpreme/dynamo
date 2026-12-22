@@ -52,7 +52,14 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         type=str,
         default="vllm",
         choices=("vllm", "sglang", "trtllm"),
-        help="DynamoCheckpoint backend to test.",
+        help="Snapshot checkpoint backend to test.",
+    )
+    parser.addoption(
+        "--checkpoint-tp",
+        type=int,
+        default=1,
+        help="Tensor-parallel size of the checkpointed worker; it uses one GPU "
+        "per rank.",
     )
     parser.addoption(
         "--model-cache-pvc",
