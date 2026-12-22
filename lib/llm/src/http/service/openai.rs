@@ -1298,7 +1298,13 @@ async fn completions_single(
     // todo - error handling should be more robust
     let (engine, parsing_options) = state
         .manager()
-        .get_completions_engine_with_parsing(&model)
+        .get_completions_engine_for_target_with_parsing(
+            &model,
+            request
+                .nvext
+                .as_ref()
+                .and_then(|ext| ext.backend_instance_id),
+        )
         .map_err(|e| {
             let err_response = ErrorMessage::from_model_error(&e);
             inflight_guard.mark_error(extract_error_type_from_response(&err_response));
@@ -1592,7 +1598,13 @@ async fn completions_batch(
 
     let (engine, parsing_options) = state
         .manager()
-        .get_completions_engine_with_parsing(&model)
+        .get_completions_engine_for_target_with_parsing(
+            &model,
+            request
+                .nvext
+                .as_ref()
+                .and_then(|ext| ext.backend_instance_id),
+        )
         .map_err(|e| {
             let err_response = ErrorMessage::from_model_error(&e);
             inflight_guard.mark_error(extract_error_type_from_response(&err_response));
@@ -3550,7 +3562,10 @@ async fn chat_completions(
 
     let (engine, parsing_options) = state
         .manager()
-        .get_chat_completions_engine_with_parsing(&model)
+        .get_chat_completions_engine_for_target_with_parsing(
+            &model,
+            request.nvext.as_ref().and_then(|ext| ext.backend_instance_id),
+        )
         .map_err(|e| {
             let err_response = ErrorMessage::from_model_error(&e);
             inflight_guard.mark_error(extract_error_type_from_response(&err_response));
@@ -4261,7 +4276,10 @@ async fn responses(
 
     let (engine, parsing_options) = state
         .manager()
-        .get_chat_completions_engine_with_parsing(&model)
+        .get_chat_completions_engine_for_target_with_parsing(
+            &model,
+            request.nvext.as_ref().and_then(|ext| ext.backend_instance_id),
+        )
         .map_err(|e| {
             let err_response = ErrorMessage::from_model_error(&e);
             inflight_guard.mark_error(extract_error_type_from_response(&err_response));

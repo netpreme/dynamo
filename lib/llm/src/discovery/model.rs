@@ -659,11 +659,33 @@ impl Model {
 
     // -- Combined engine + parsing options (atomically from one WorkerSet) --
 
+    pub fn get_chat_engine_for_target_with_parsing(
+        &self,
+        target_worker_id: Option<u64>,
+    ) -> Result<(OpenAIChatCompletionsStreamingEngine, ParsingOptions), ModelManagerError> {
+        self.select_worker_set_for_target_with(target_worker_id, |ws| {
+            ws.chat_engine.clone().map(|e| (e, ws.parsing_options()))
+        })
+        .ok_or_else(|| self.engine_error(self.has_chat_engine()))
+    }
+
     pub fn get_chat_engine_with_parsing(
         &self,
     ) -> Result<(OpenAIChatCompletionsStreamingEngine, ParsingOptions), ModelManagerError> {
         self.select_worker_set_with(|ws| ws.chat_engine.clone().map(|e| (e, ws.parsing_options())))
             .ok_or_else(|| self.engine_error(self.has_chat_engine()))
+    }
+
+    pub fn get_completions_engine_for_target_with_parsing(
+        &self,
+        target_worker_id: Option<u64>,
+    ) -> Result<(OpenAICompletionsStreamingEngine, ParsingOptions), ModelManagerError> {
+        self.select_worker_set_for_target_with(target_worker_id, |ws| {
+            ws.completions_engine
+                .clone()
+                .map(|e| (e, ws.parsing_options()))
+        })
+        .ok_or_else(|| self.engine_error(self.has_completions_engine()))
     }
 
     pub fn get_completions_engine_with_parsing(
@@ -746,17 +768,24 @@ impl Model {
     where
         F: Fn(&WorkerSet) -> Option<T>,
     {
-        // One snapshot drives both the readiness filter and candidate
-        // eligibility, so a concurrent add/remove can't make us treat a
-        // namespace as complete while routing to a set that lost a peer. It also
-        // avoids re-entering the DashMap mid-iteration, which can deadlock.
+        self.select_worker_set_for_target_with(None, extract)
+    }
+
+    /// Apply the explicit worker target at pool selection, using the same
+    /// admission membership that the selected routing plane observes.
+    /// In-process models have no discovery membership and keep existing behavior.
+    fn select_worker_set_for_target_with<T, F>(&self, worker: Option<u64>, extract: F) -> Option<T>
+    where
+        F: Fn(&WorkerSet) -> Option<T>,
+    {
+        // One snapshot drives readiness and candidate eligibility. It also
+        // avoids re-entering the DashMap mid-iteration.
         let snapshot: Vec<Arc<WorkerSet>> = self
             .worker_sets
             .iter()
             .map(|entry| entry.value().clone())
             .collect();
 
-        // Namespaces whose worker set is complete, evaluated against the snapshot.
         let mut namespaces: Vec<&str> = snapshot.iter().map(|ws| ws.namespace()).collect();
         namespaces.sort_unstable();
         namespaces.dedup();
@@ -772,24 +801,31 @@ impl Model {
             })
             .collect();
 
-        // Fast path: single set (same zero-worker filtering as the multi-set path below)
         if snapshot.len() == 1 {
             let ws = &snapshot[0];
             if ws.worker_count() == 0 || !ready_namespaces.contains(ws.namespace()) {
                 return None;
             }
+            if worker.is_some_and(|id| {
+                ws.topology_target()
+                    .is_some_and(|binding| !binding.admitted_ids.borrow().contains(&id))
+            }) {
+                return None;
+            }
             return extract(ws);
         }
 
-        // Collect eligible sets with their worker counts, skipping sets with no workers or sets in
-        // a namespace whose worker set is incomplete.
-        // In-process models (no discovery watcher) return count=1, so they always participate.
-        // Discovery models with count=0 have no available workers and are skipped.
         let eligible: Vec<(T, usize)> = snapshot
             .iter()
             .filter_map(|ws| {
                 let count = ws.worker_count();
                 if count == 0 || !ready_namespaces.contains(ws.namespace()) {
+                    return None;
+                }
+                if worker.is_some_and(|id| {
+                    ws.topology_target()
+                        .is_some_and(|binding| !binding.admitted_ids.borrow().contains(&id))
+                }) {
                     return None;
                 }
                 extract(ws).map(|val| (val, count))
@@ -799,12 +835,10 @@ impl Model {
         if eligible.is_empty() {
             return None;
         }
-
         if eligible.len() == 1 {
             return eligible.into_iter().next().map(|(val, _)| val);
         }
 
-        // Weighted random selection proportional to worker count
         let total_weight: usize = eligible.iter().map(|(_, w)| w).sum();
         let mut pick = rand::rng().random_range(0..total_weight);
         for (val, weight) in eligible {
@@ -813,7 +847,6 @@ impl Model {
             }
             pick -= weight;
         }
-        // Should not reach here, but fallback to None
         None
     }
 }
@@ -828,6 +861,7 @@ mod tests {
     use crate::protocols::common::preprocessor::PreprocessedRequest;
     use crate::protocols::{Annotated, common::llm_backend::LLMEngineOutput};
     use async_trait::async_trait;
+    use dynamo_runtime::component::Endpoint;
     use dynamo_runtime::engine::AsyncEngine;
     use dynamo_runtime::pipeline::{Error, ManyOut, SingleIn};
     use tokio::sync::watch;
@@ -889,6 +923,33 @@ mod tests {
     }
 
     /// Create a WorkerSet backed by a watch channel so worker_count reflects the vec length.
+    fn targeted_worker_set(
+        endpoint: Endpoint,
+        admitted_ids: watch::Receiver<Vec<u64>>,
+    ) -> Arc<WorkerSet> {
+        let mut card = ModelDeploymentCard::default();
+        card.worker_type = Some(crate::worker_type::WorkerType::Aggregated);
+        let engine: OpenAIChatCompletionsStreamingEngine =
+            Arc::new(crate::engines::StreamingEngineAdapter::new(crate::engines::make_echo_engine()));
+        let mut ws = WorkerSet::new(
+            endpoint.id().namespace,
+            "checksum".to_string(),
+            card.clone(),
+        );
+        let (workers_tx, workers_rx) = watch::channel(vec![101]);
+        std::mem::forget(workers_tx);
+        ws.set_instance_watcher(workers_rx);
+        ws.set_topology_target(crate::discovery::CommittedWorkerSetTarget {
+            group: endpoint.id().to_string(),
+            endpoint,
+            generation: 1,
+            card: Arc::new(card),
+            admitted_ids,
+        });
+        ws.chat_engine = Some(engine);
+        Arc::new(ws)
+    }
+
     fn make_worker_set_with_count(
         namespace: &str,
         mdcsum: &str,
@@ -902,6 +963,65 @@ mod tests {
         );
         ws.set_instance_watcher(rx);
         (Arc::new(ws), tx)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explicit_worker_selects_only_its_admitted_pool() {
+        let runtime = dynamo_runtime::Runtime::from_current().unwrap();
+        let distributed = dynamo_runtime::DistributedRuntime::new(
+            runtime,
+            dynamo_runtime::distributed::DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let component = distributed
+            .namespace("targeted")
+            .unwrap()
+            .component("workers")
+            .unwrap();
+        let first = component.endpoint("first");
+        let second = component.endpoint("second");
+        let (first_tx, first_rx) = watch::channel(vec![101]);
+        let (second_tx, second_rx) = watch::channel(vec![202]);
+        let model = Model::new("targeted".into());
+        model.add_worker_set("first".into(), targeted_worker_set(first, first_rx));
+        model.add_worker_set("second".into(), targeted_worker_set(second, second_rx));
+        for _ in 0..32 {
+            assert!(
+                model
+                    .get_chat_engine_for_target_with_parsing(Some(101))
+                    .is_ok()
+            );
+            assert!(
+                model
+                    .get_chat_engine_for_target_with_parsing(Some(202))
+                    .is_ok()
+            );
+        }
+        assert!(model.get_chat_engine_for_target_with_parsing(None).is_ok());
+        assert!(
+            model
+                .get_chat_engine_for_target_with_parsing(Some(999))
+                .is_err()
+        );
+
+        first_tx.send(Vec::new()).unwrap();
+        assert!(
+            model
+                .get_chat_engine_for_target_with_parsing(Some(101))
+                .is_err()
+        );
+        assert!(
+            model
+                .get_chat_engine_for_target_with_parsing(Some(202))
+                .is_ok()
+        );
+        second_tx.send(Vec::new()).unwrap();
+        assert!(
+            model
+                .get_chat_engine_for_target_with_parsing(Some(202))
+                .is_err()
+        );
     }
 
     #[test]

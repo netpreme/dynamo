@@ -1501,6 +1501,25 @@ impl ModelManager {
 
     // -- Combined engine + parsing options (atomically from one WorkerSet) --
 
+    pub fn get_chat_completions_engine_for_target_with_parsing(
+        &self,
+        model: &str,
+        target_worker_id: Option<u64>,
+    ) -> Result<
+        (
+            crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine,
+            crate::protocols::openai::ParsingOptions,
+        ),
+        ModelManagerError,
+    > {
+        self.catalog
+            .load()
+            .models
+            .get(model)
+            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
+            .get_chat_engine_for_target_with_parsing(target_worker_id)
+    }
+
     pub fn get_chat_completions_engine_with_parsing(
         &self,
         model: &str,
@@ -1516,7 +1535,26 @@ impl ModelManager {
             .models
             .get(model)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_chat_engine_with_parsing()
+            .get_chat_engine_for_target_with_parsing(None)
+    }
+
+    pub fn get_completions_engine_for_target_with_parsing(
+        &self,
+        model: &str,
+        target_worker_id: Option<u64>,
+    ) -> Result<
+        (
+            crate::types::openai::completions::OpenAICompletionsStreamingEngine,
+            crate::protocols::openai::ParsingOptions,
+        ),
+        ModelManagerError,
+    > {
+        self.catalog
+            .load()
+            .models
+            .get(model)
+            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
+            .get_completions_engine_for_target_with_parsing(target_worker_id)
     }
 
     pub fn get_completions_engine_with_parsing(
@@ -1534,7 +1572,7 @@ impl ModelManager {
             .models
             .get(model)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_completions_engine_with_parsing()
+            .get_completions_engine_for_target_with_parsing(None)
     }
 
     pub fn get_generate_engine_with_parsing(
